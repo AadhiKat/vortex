@@ -4,9 +4,9 @@
 //! Native comparison kernels.
 //!
 //! [`execute_compare`] dispatches on the logical [`DType`] of its operands and evaluates every
-//! comparison directly over Vortex canonical arrays — bit buffers for booleans, lane kernels from
-//! `vortex-compute` for primitives and decimals, binary views for strings/bytes, and a row-wise
-//! comparator for nested types. There is no Arrow fallback.
+//! comparison directly over Vortex canonical arrays: bit buffers for booleans, explicit x86 SIMD
+//! or portable lane kernels for primitives, lane kernels for decimals, binary views for
+//! strings/bytes, and a row-wise comparator for nested types. There is no Arrow fallback.
 //!
 //! Floating point values compare with Vortex's total ordering (`NaN` is the largest value,
 //! `-0.0 < +0.0`, and equality is bitwise), matching [`Scalar`] comparison semantics.
@@ -282,8 +282,14 @@ pub(super) fn ordering_predicate(op: CompareOperator) -> fn(Ordering) -> bool {
 }
 
 /// Freeze `len` bits packed into `words` (LSB-first, 64 lanes per word) into a [`BitBuffer`].
-pub(super) fn bit_buffer_from_words(words: BufferMut<u64>, len: usize) -> BitBuffer {
+pub(super) fn bit_buffer_from_words(mut words: BufferMut<u64>, len: usize) -> BitBuffer {
     debug_assert!(words.len() * 64 >= len);
+
+    // Byte reinterpretation must preserve LSB-first lane order on big-endian hosts.
+    for word in words.iter_mut() {
+        *word = word.to_le();
+    }
+
     let mut bytes = words.into_byte_buffer();
     bytes.truncate(len.div_ceil(8));
     BitBuffer::new(bytes.freeze(), len)

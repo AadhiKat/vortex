@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Native comparison of primitive arrays via bit-packing lane kernels.
+//! Native comparison of primitive arrays with Vortex's scalar ordering semantics.
+//!
+//! The outer comparison path owns decoding, validity, and the portable bit-packing fallback.
+//! On x86-64, [`simd`] can replace the value loop with explicit AVX2 or AVX-512 kernels.
+
+mod simd;
 
 use vortex_buffer::BitBuffer;
 use vortex_error::VortexResult;
@@ -41,7 +46,7 @@ pub(super) fn compare_primitive(
     })
 }
 
-fn compare_primitive_typed<T: NativePType>(
+fn compare_primitive_typed<T: NativePType + simd::SimdCompare>(
     lhs: &ArrayRef,
     rhs: &ArrayRef,
     op: CompareOperator,
@@ -105,7 +110,15 @@ fn apply_op<T: NativePType>(lhs: T, rhs: T, op: CompareOperator) -> bool {
     }
 }
 
-fn compare_slices<T: NativePType>(lhs: &[T], rhs: &[T], op: CompareOperator) -> BitBuffer {
+fn compare_slices<T: NativePType + simd::SimdCompare>(
+    lhs: &[T],
+    rhs: &[T],
+    op: CompareOperator,
+) -> BitBuffer {
+    if let Some(bits) = simd::try_compare_slices(lhs, rhs, op) {
+        return bits;
+    }
+
     // Dispatch the operator outside the lane loop so each instantiation vectorizes a single
     // branch-free predicate.
     match op {
@@ -118,7 +131,15 @@ fn compare_slices<T: NativePType>(lhs: &[T], rhs: &[T], op: CompareOperator) -> 
     }
 }
 
-fn compare_slice_constant<T: NativePType>(lhs: &[T], rhs: T, op: CompareOperator) -> BitBuffer {
+fn compare_slice_constant<T: NativePType + simd::SimdCompare>(
+    lhs: &[T],
+    rhs: T,
+    op: CompareOperator,
+) -> BitBuffer {
+    if let Some(bits) = simd::try_compare_slice_constant(lhs, rhs, op) {
+        return bits;
+    }
+
     match op {
         CompareOperator::Eq => collect_bits(lhs, |a: T| a.is_eq(rhs)),
         CompareOperator::NotEq => collect_bits(lhs, |a: T| !a.is_eq(rhs)),
@@ -128,3 +149,6 @@ fn compare_slice_constant<T: NativePType>(lhs: &[T], rhs: T, op: CompareOperator
         CompareOperator::Lte => collect_bits(lhs, |a: T| a.is_le(rhs)),
     }
 }
+
+#[cfg(test)]
+mod tests;
