@@ -30,6 +30,7 @@ use vortex_error::vortex_ensure;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::dtype::DType;
 use crate::dtype::Nullability::NonNullable;
@@ -256,8 +257,19 @@ impl PatchesV2 {
         if index >= self.array_len {
             return Ok(SearchResult::NotFound(self.num_patches()));
         }
+        let grid = self.offset + index;
+        if let (Some(locals), Some(offsets)) = (
+            self.indices.as_opt::<Primitive>(),
+            self.chunk_offsets.as_opt::<Primitive>(),
+        ) {
+            return Ok(search_local(
+                locals.as_slice::<u16>(),
+                offsets.as_slice::<u32>(),
+                grid,
+            ));
+        }
         let (locals, offsets) = self.canonical_parts(ctx)?;
-        Ok(search_local(&locals, &offsets, self.offset + index))
+        Ok(search_local(&locals, &offsets, grid))
     }
 
     /// Return the patch value at logical `index`, if one exists.
@@ -313,9 +325,10 @@ impl PatchesV2 {
         }))
     }
 
-    /// Canonicalize the index and chunk-offset children into typed buffers.
+    /// Execute the index and chunk-offset children into typed buffers.
     ///
-    /// Canonical children are borrowed without copying; encoded children are executed once.
+    /// This is the slow path for encoded children; canonical children are read in place by the
+    /// callers' downcast fast paths.
     fn canonical_parts(&self, ctx: &mut ExecutionCtx) -> VortexResult<(Buffer<u16>, Buffer<u32>)> {
         let locals = self
             .indices
