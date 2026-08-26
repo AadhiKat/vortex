@@ -707,3 +707,92 @@ fn tpch_per_table_patches_v2_report() -> VortexResult<()> {
     )?;
     Ok(())
 }
+
+/// Reports compressed sizes with and without bitpacked patch index children, per TPC-H table.
+///
+/// Run with `TPCH_SF=1` in release for the report the PR quotes:
+/// `TPCH_SF=1 cargo test -p vortex-btrblocks --release tpch_patch_index_compression_report -- --ignored --nocapture`
+#[test]
+#[ignore = "slow: generates TPC-H tables; run explicitly with --ignored"]
+fn tpch_patch_index_compression_report() -> VortexResult<()> {
+    use tpchgen::generators::OrderGenerator;
+    use tpchgen::generators::PartSuppGenerator;
+    use tpchgen_arrow::OrderArrow;
+    use tpchgen_arrow::PartSuppArrow;
+
+    use crate::force_patch_index_bitpack;
+
+    let scale_factor: f64 = std::env::var("TPCH_SF")
+        .ok()
+        .and_then(|sf| sf.parse().ok())
+        .unwrap_or(0.1);
+    let batch_size = 1 << 16;
+    let mut ctx = execution_ctx();
+    let session = trace_session();
+
+    let mut report =
+        |table: &str, batches: &mut dyn Iterator<Item = RecordBatch>| -> VortexResult<()> {
+            let mut raw = 0u64;
+            let mut packed = 0u64;
+            let mut verified = false;
+            for batch in batches {
+                let schema = batch.schema();
+                let array = session.arrow().from_arrow_record_batch(batch, &schema)?;
+
+                force_patch_index_bitpack(false);
+                let plain = BtrBlocksCompressor::default().compress(&array, &mut ctx)?;
+                force_patch_index_bitpack(true);
+                let bitpacked = BtrBlocksCompressor::default().compress(&array, &mut ctx)?;
+                raw += plain.nbytes();
+                packed += bitpacked.nbytes();
+
+                // Prove the bitpacked patch indices decode losslessly, once per table.
+                if !verified {
+                    let expected = plain.clone().execute::<Canonical>(&mut ctx)?.into_array();
+                    let actual = bitpacked
+                        .clone()
+                        .execute::<Canonical>(&mut ctx)?
+                        .into_array();
+                    assert_arrays_eq!(expected, actual, &mut ctx);
+                    verified = true;
+                }
+            }
+            let delta = raw as i64 - packed as i64;
+            println!(
+                "{table:<10} plain={raw:<12} bitpacked_patch_indices={packed:<12} saved={delta} \
+             ({:.3}%)",
+                delta as f64 * 100.0 / raw as f64
+            );
+            Ok(())
+        };
+
+    let lineitem = LineItemGenerator::new_with_distributions_and_text_pool(
+        scale_factor,
+        1,
+        1,
+        Distributions::static_default(),
+        &TEXT_POOL,
+    );
+    report(
+        "lineitem",
+        &mut LineItemArrow::new(lineitem).with_batch_size(batch_size),
+    )?;
+    let orders = OrderGenerator::new_with_distributions_and_text_pool(
+        scale_factor,
+        1,
+        1,
+        Distributions::static_default(),
+        &TEXT_POOL,
+    );
+    report(
+        "orders",
+        &mut OrderArrow::new(orders).with_batch_size(batch_size),
+    )?;
+    let partsupp = PartSuppGenerator::new_with_text_pool(scale_factor, 1, 1, &TEXT_POOL);
+    report(
+        "partsupp",
+        &mut PartSuppArrow::new(partsupp).with_batch_size(batch_size),
+    )?;
+    force_patch_index_bitpack(true);
+    Ok(())
+}
