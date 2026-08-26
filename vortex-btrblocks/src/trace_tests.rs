@@ -556,3 +556,154 @@ fn lineitem_sf1_decompress_uses_patches_v2() -> VortexResult<()> {
     );
     Ok(())
 }
+
+/// Per-table TPC-H report: compress every table at the given scale factor, decode every column,
+/// and report how many patched arrays each table produced and how many scattered through
+/// `PatchesV2`. Run manually:
+/// `cargo test --release -p vortex-btrblocks tpch_per_table -- --ignored --nocapture`
+#[test]
+#[ignore = "generates and compresses all TPC-H tables at scale factor one"]
+fn tpch_per_table_patches_v2_report() -> VortexResult<()> {
+    use tpchgen::generators::CustomerGenerator;
+    use tpchgen::generators::NationGenerator;
+    use tpchgen::generators::OrderGenerator;
+    use tpchgen::generators::PartGenerator;
+    use tpchgen::generators::PartSuppGenerator;
+    use tpchgen::generators::RegionGenerator;
+    use tpchgen::generators::SupplierGenerator;
+    use tpchgen_arrow::CustomerArrow;
+    use tpchgen_arrow::NationArrow;
+    use tpchgen_arrow::OrderArrow;
+    use tpchgen_arrow::PartArrow;
+    use tpchgen_arrow::PartSuppArrow;
+    use tpchgen_arrow::RegionArrow;
+    use tpchgen_arrow::SupplierArrow;
+    use vortex_fastlanes::bitpack_decompress::force_patches_v2_scatter;
+    use vortex_fastlanes::bitpack_decompress::patches_v2_apply_count;
+
+    force_patches_v2_scatter(true);
+    let scale_factor: f64 = std::env::var("TPCH_SF")
+        .ok()
+        .and_then(|sf| sf.parse().ok())
+        .unwrap_or(1.0);
+    let batch_size = 1 << 16;
+    let mut ctx = execution_ctx();
+    let session = trace_session();
+
+    let mut report = |table: &str,
+                      batches: &mut dyn Iterator<Item = RecordBatch>|
+     -> VortexResult<()> {
+        let before = patches_v2_apply_count();
+        let mut rows = 0usize;
+        let mut patched_arrays = 0usize;
+        let mut bitpacked_arrays = 0usize;
+        for batch in batches {
+            let schema = batch.schema();
+            let array = session.arrow().from_arrow_record_batch(batch, &schema)?;
+            rows += array.len();
+            let compressed = BtrBlocksCompressor::default().compress(&array, &mut ctx)?;
+            let tree = compressed.display_tree().to_string();
+            patched_arrays += tree.matches("patch_indices").count();
+            bitpacked_arrays += tree.matches("fastlanes.bitpacked").count();
+            let columns: Vec<(String, ArrayRef)> = compressed
+                .as_::<Struct>()
+                .iter_unmasked_fields()
+                .cloned()
+                .enumerate()
+                .map(|(idx, column)| (format!("column{idx}"), column))
+                .collect();
+            for (name, column) in columns {
+                let column_tree = column.display_tree().to_string();
+                let column_patched = column_tree.matches("patch_indices").count();
+                let column_before = patches_v2_apply_count();
+                column.execute::<Canonical>(&mut ctx)?;
+                let column_applies = patches_v2_apply_count() - column_before;
+                if column_patched > 0 && std::env::var("TPCH_COLUMN_DEBUG").is_ok() {
+                    let root = column_tree.lines().next().unwrap_or("").trim().to_string();
+                    println!(
+                        "  {table} {name}: patched={column_patched} scatters={column_applies} root={root}"
+                    );
+                    if column_applies == 0 && std::env::var("TPCH_TREE_DEBUG").is_ok() {
+                        println!("{column_tree}");
+                    }
+                }
+            }
+        }
+        let applies = patches_v2_apply_count() - before;
+        println!(
+            "{table:<10} rows={rows:<8} bitpacked_arrays={bitpacked_arrays:<4} \
+             patched_arrays={patched_arrays:<4} patches_v2_scatters={applies}"
+        );
+        Ok(())
+    };
+
+    let lineitem = LineItemGenerator::new_with_distributions_and_text_pool(
+        scale_factor,
+        1,
+        1,
+        Distributions::static_default(),
+        &TEXT_POOL,
+    );
+    report(
+        "lineitem",
+        &mut LineItemArrow::new(lineitem).with_batch_size(batch_size),
+    )?;
+    let orders = OrderGenerator::new_with_distributions_and_text_pool(
+        scale_factor,
+        1,
+        1,
+        Distributions::static_default(),
+        &TEXT_POOL,
+    );
+    report(
+        "orders",
+        &mut OrderArrow::new(orders).with_batch_size(batch_size),
+    )?;
+    let partsupp = PartSuppGenerator::new_with_text_pool(scale_factor, 1, 1, &TEXT_POOL);
+    report(
+        "partsupp",
+        &mut PartSuppArrow::new(partsupp).with_batch_size(batch_size),
+    )?;
+    let customer = CustomerGenerator::new_with_distributions_and_text_pool(
+        scale_factor,
+        1,
+        1,
+        Distributions::static_default(),
+        &TEXT_POOL,
+    );
+    report(
+        "customer",
+        &mut CustomerArrow::new(customer).with_batch_size(batch_size),
+    )?;
+    let part = PartGenerator::new_with_distributions_and_text_pool(
+        scale_factor,
+        1,
+        1,
+        Distributions::static_default(),
+        &TEXT_POOL,
+    );
+    report(
+        "part",
+        &mut PartArrow::new(part).with_batch_size(batch_size),
+    )?;
+    let supplier = SupplierGenerator::new_with_distributions_and_text_pool(
+        scale_factor,
+        1,
+        1,
+        Distributions::static_default(),
+        &TEXT_POOL,
+    );
+    report(
+        "supplier",
+        &mut SupplierArrow::new(supplier).with_batch_size(batch_size),
+    )?;
+    report(
+        "nation",
+        &mut NationArrow::new(NationGenerator::default()).with_batch_size(batch_size),
+    )?;
+    report(
+        "region",
+        &mut RegionArrow::new(RegionGenerator::default()).with_batch_size(batch_size),
+    )?;
+    Ok(())
+}
