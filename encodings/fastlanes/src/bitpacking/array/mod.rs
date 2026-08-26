@@ -385,11 +385,16 @@ mod test {
 
         let packed_with_patches = BitPackedData::encode(&parray, 9, &mut ctx).unwrap();
         assert!(packed_with_patches.patches().is_some());
+        let applies_before = crate::bitpack_decompress::patches_v2_apply_count();
         let packed_primitive = packed_with_patches
             .as_array()
             .clone()
             .execute::<PrimitiveArray>(&mut ctx)
             .unwrap();
+        assert!(
+            crate::bitpack_decompress::patches_v2_apply_count() > applies_before,
+            "expected the chunk-local patch path"
+        );
         assert_arrays_eq!(
             packed_primitive,
             PrimitiveArray::new(values, vortex_array::validity::Validity::NonNullable),

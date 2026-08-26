@@ -229,3 +229,55 @@ fn search_index_full_range_random_v2(bencher: Bencher) {
         queries_full_range(),
     );
 }
+
+fn bench_apply_v1(bencher: Bencher, patches: Patches) {
+    let mut ctx = array_session().create_execution_ctx();
+    let indices = patches
+        .indices()
+        .clone()
+        .execute::<vortex_array::arrays::PrimitiveArray>(&mut ctx)
+        .unwrap();
+    bencher
+        .with_inputs(|| vec![0i64; ARRAY_LEN])
+        .bench_local_values(|mut dst| {
+            for &index in indices.as_slice::<u64>() {
+                dst[index as usize] = 1;
+            }
+            divan::black_box(dst);
+        });
+}
+
+fn bench_apply_v2(bencher: Bencher, patches: PatchesV2) {
+    let mut ctx = array_session().create_execution_ctx();
+    bencher
+        .with_inputs(|| vec![0i64; ARRAY_LEN])
+        .bench_local_values(|mut dst| {
+            patches
+                .apply_each(&mut ctx, |logical, _ordinal| dst[logical] = 1)
+                .unwrap();
+            divan::black_box(dst);
+        });
+}
+
+#[divan::bench]
+fn apply_full_range(bencher: Bencher) {
+    bench_apply_v1(bencher, full_range_patches(false));
+}
+
+#[divan::bench]
+fn apply_full_range_v2(bencher: Bencher) {
+    bench_apply_v2(bencher, patches_v2_from(&full_range_patches(false)));
+}
+
+#[divan::bench]
+fn slice_unaligned(bencher: Bencher) {
+    let patches = full_range_patches(true);
+    bencher.bench(|| divan::black_box(patches.slice(1_000..900_000).unwrap()));
+}
+
+#[divan::bench]
+fn slice_unaligned_v2(bencher: Bencher) {
+    let patches = patches_v2_from(&full_range_patches(true));
+    let mut ctx = array_session().create_execution_ctx();
+    bencher.bench_local(|| divan::black_box(patches.slice(1_000..900_000, &mut ctx).unwrap()));
+}

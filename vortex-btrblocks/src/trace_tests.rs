@@ -468,3 +468,89 @@ fn trace_scan_take_on_compressed_table() -> VortexResult<()> {
 
     Ok(())
 }
+
+/// Compress `batches` lineitem batches at `scale_factor` and decompress them, returning how many
+/// scatters went through the chunk-local `PatchesV2` path.
+fn count_patches_v2_applies(scale_factor: f64, batch_size: usize) -> VortexResult<u64> {
+    use tpchgen::generators::OrderGenerator;
+    use tpchgen::generators::PartSuppGenerator;
+    use tpchgen_arrow::OrderArrow;
+    use tpchgen_arrow::PartSuppArrow;
+    use vortex_fastlanes::bitpack_decompress::patches_v2_apply_count;
+
+    let before = patches_v2_apply_count();
+    let mut ctx = execution_ctx();
+    let session = trace_session();
+    let mut roundtrip = |batch: RecordBatch| -> VortexResult<()> {
+        let schema = batch.schema();
+        let array = session.arrow().from_arrow_record_batch(batch, &schema)?;
+        let compressed = BtrBlocksCompressor::default().compress(&array, &mut ctx)?;
+        // A canonical struct keeps compressed children, so decode each column explicitly.
+        let columns: Vec<ArrayRef> = compressed
+            .as_::<Struct>()
+            .iter_unmasked_fields()
+            .cloned()
+            .collect();
+        for column in columns {
+            let decoded = column.execute::<Canonical>(&mut ctx)?.into_array();
+            assert_eq!(decoded.len(), array.len());
+        }
+        Ok(())
+    };
+
+    let lineitem = LineItemGenerator::new_with_distributions_and_text_pool(
+        scale_factor,
+        1,
+        1,
+        Distributions::static_default(),
+        &TEXT_POOL,
+    );
+    for batch in LineItemArrow::new(lineitem).with_batch_size(batch_size) {
+        roundtrip(batch)?;
+    }
+    let orders = OrderGenerator::new_with_distributions_and_text_pool(
+        scale_factor,
+        1,
+        1,
+        Distributions::static_default(),
+        &TEXT_POOL,
+    );
+    for batch in OrderArrow::new(orders).with_batch_size(batch_size) {
+        roundtrip(batch)?;
+    }
+    let partsupp = PartSuppGenerator::new_with_text_pool(scale_factor, 1, 1, &TEXT_POOL);
+    for batch in PartSuppArrow::new(partsupp).with_batch_size(batch_size) {
+        roundtrip(batch)?;
+    }
+    Ok(patches_v2_apply_count() - before)
+}
+
+/// Lineitem compression produces bit-packed columns with patches, and decompressing them goes
+/// through the chunk-local `PatchesV2` scatter.
+#[test]
+fn lineitem_decompress_uses_patches_v2() -> VortexResult<()> {
+    let applies = count_patches_v2_applies(0.01, 1 << 14)?;
+    assert!(
+        applies > 0,
+        "expected decompression to scatter patches through PatchesV2"
+    );
+    Ok(())
+}
+
+/// The full TPC-H scale-factor-1 lineitem validation. Run manually:
+/// `TPCH_SF=1 cargo test --release -p vortex-btrblocks lineitem_decompress -- --ignored --nocapture`
+#[test]
+#[ignore = "generates and compresses six million lineitem rows"]
+fn lineitem_sf1_decompress_uses_patches_v2() -> VortexResult<()> {
+    let scale_factor = std::env::var("TPCH_SF")
+        .ok()
+        .and_then(|sf| sf.parse().ok())
+        .unwrap_or(1.0);
+    let applies = count_patches_v2_applies(scale_factor, 1 << 16)?;
+    println!("PatchesV2 scatters at SF {scale_factor}: {applies}");
+    assert!(
+        applies > 0,
+        "expected decompression to scatter patches through PatchesV2"
+    );
+    Ok(())
+}

@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::mem::MaybeUninit;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use fastlanes::BitPacking;
 use itertools::Itertools;
@@ -16,6 +18,7 @@ use vortex_array::dtype::NativePType;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::patches::Patches;
+use vortex_array::patches_v2::PatchesV2;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -142,11 +145,22 @@ pub(crate) fn apply_patches_to_uninit_range<S: NativePType, T: NativePType, F: F
 ) -> VortexResult<()> {
     assert_eq!(patches.array_len(), dst.len());
 
-    let indices = patches.indices().clone().execute::<PrimitiveArray>(ctx)?;
     let values = patches.values().clone().execute::<PrimitiveArray>(ctx)?;
     assert!(values.all_valid(ctx)?, "Patch values must be all valid");
     let values = values.as_slice::<S>();
 
+    // Chunked patch sets scatter through the chunk-local PatchesV2 form to exercise it on the
+    // real decompression path. The conversion is one pass over the (sparse) patch indices.
+    if patches.chunk_offsets().is_some() {
+        let v2 = PatchesV2::from_patches(patches, ctx)?;
+        v2.apply_each(ctx, |logical, ordinal| {
+            dst.set_value(logical, f(values[ordinal]));
+        })?;
+        PATCHES_V2_APPLIES.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
+
+    let indices = patches.indices().clone().execute::<PrimitiveArray>(ctx)?;
     match_each_unsigned_integer_ptype!(indices.ptype(), |P| {
         for (index, &value) in indices.as_slice::<P>().iter().zip_eq(values) {
             dst.set_value(
@@ -156,6 +170,16 @@ pub(crate) fn apply_patches_to_uninit_range<S: NativePType, T: NativePType, F: F
         }
     });
     Ok(())
+}
+
+static PATCHES_V2_APPLIES: AtomicU64 = AtomicU64::new(0);
+
+/// The number of decompressions that scattered patches through [`PatchesV2`].
+///
+/// This instruments the chunk-local patch path so integration tests can assert real read paths
+/// exercise it.
+pub fn patches_v2_apply_count() -> u64 {
+    PATCHES_V2_APPLIES.load(Ordering::Relaxed)
 }
 
 pub fn unpack_single(array: ArrayView<'_, BitPacked>, index: usize) -> Scalar {

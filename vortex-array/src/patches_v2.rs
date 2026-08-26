@@ -28,6 +28,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 
 use crate::ArrayRef;
+use crate::ArrayView;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::arrays::Primitive;
@@ -254,22 +255,52 @@ impl PatchesV2 {
     /// Returns [`SearchResult::Found`] with the patch ordinal, or [`SearchResult::NotFound`]
     /// with the insertion point.
     pub fn search_index(&self, index: usize, ctx: &mut ExecutionCtx) -> VortexResult<SearchResult> {
+        if let Some(view) = self.view() {
+            return Ok(view.search_index(index));
+        }
         if index >= self.array_len {
             return Ok(SearchResult::NotFound(self.num_patches()));
         }
-        let grid = self.offset + index;
-        if let (Some(locals), Some(offsets)) = (
-            self.indices.as_opt::<Primitive>(),
-            self.chunk_offsets.as_opt::<Primitive>(),
-        ) {
-            return Ok(search_local(
-                locals.as_slice::<u16>(),
-                offsets.as_slice::<u32>(),
-                grid,
-            ));
+        let (locals, offsets) = self.canonical_parts(ctx)?;
+        Ok(search_local(&locals, &offsets, self.offset + index))
+    }
+
+    /// Borrow a resolved view over canonical index and chunk-offset children.
+    ///
+    /// Returns `None` when either child is not a canonical primitive array. Hot loops should
+    /// resolve the view once and query it repeatedly; each call performs the downcasts.
+    pub fn view(&self) -> Option<PatchesV2View<'_>> {
+        let locals = self.indices.as_opt::<Primitive>()?;
+        let offsets = self.chunk_offsets.as_opt::<Primitive>()?;
+        Some(PatchesV2View {
+            locals,
+            offsets,
+            offset: self.offset,
+            array_len: self.array_len,
+        })
+    }
+
+    /// Visit every patch as `(logical_index, patch_ordinal)`, in patch order.
+    ///
+    /// This is the decompression primitive: callers scatter the canonicalized patch values over
+    /// a decoded buffer without materializing global indices.
+    pub fn apply_each(
+        &self,
+        ctx: &mut ExecutionCtx,
+        mut apply: impl FnMut(usize, usize),
+    ) -> VortexResult<()> {
+        if let Some(view) = self.view() {
+            apply_each_parts(
+                view.locals.as_slice::<u16>(),
+                view.offsets.as_slice::<u32>(),
+                self.offset,
+                &mut apply,
+            );
+            return Ok(());
         }
         let (locals, offsets) = self.canonical_parts(ctx)?;
-        Ok(search_local(&locals, &offsets, grid))
+        apply_each_parts(&locals, &offsets, self.offset, &mut apply);
+        Ok(())
     }
 
     /// Return the patch value at logical `index`, if one exists.
@@ -344,6 +375,57 @@ impl PatchesV2 {
     }
 }
 
+/// A resolved, borrowed view over a [`PatchesV2`] with canonical children.
+///
+/// Constructed via [`PatchesV2::view`]; queries are plain slice reads with no dispatch,
+/// allocation, or error paths, so this is the form hot loops should hold.
+#[derive(Clone, Debug)]
+pub struct PatchesV2View<'a> {
+    locals: ArrayView<'a, Primitive>,
+    offsets: ArrayView<'a, Primitive>,
+    offset: usize,
+    array_len: usize,
+}
+
+impl PatchesV2View<'_> {
+    /// Search for a patch at logical `index`.
+    pub fn search_index(&self, index: usize) -> SearchResult {
+        if index >= self.array_len {
+            return SearchResult::NotFound(self.locals.len());
+        }
+        search_local(
+            self.locals.as_slice::<u16>(),
+            self.offsets.as_slice::<u32>(),
+            self.offset + index,
+        )
+    }
+
+    /// Returns the patch ordinal at logical `index`, if one exists.
+    pub fn patch_ordinal(&self, index: usize) -> Option<usize> {
+        self.search_index(index).to_found()
+    }
+}
+
+/// Walk every patch as `(logical_index, patch_ordinal)` from resolved parts.
+fn apply_each_parts(
+    locals: &[u16],
+    offsets: &[u32],
+    offset: usize,
+    apply: &mut impl FnMut(usize, usize),
+) {
+    // Walk patches with a chunk cursor so sparse patch sets skip empty chunks cheaply.
+    let mut chunk_idx = 0usize;
+    for (ordinal, &local) in locals.iter().enumerate() {
+        while offsets[chunk_idx + 1] as usize <= ordinal {
+            chunk_idx += 1;
+        }
+        apply(
+            chunk_idx * PATCH_CHUNK_SIZE + usize::from(local) - offset,
+            ordinal,
+        );
+    }
+}
+
 /// The grid-local index range a chunk may address, honoring first- and last-chunk trims.
 fn grid_range(
     offset: usize,
@@ -380,9 +462,7 @@ fn search_local(locals: &[u16], offsets: &[u32], grid: usize) -> SearchResult {
 
 #[cfg(test)]
 mod tests {
-    use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
-    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
 
     use super::*;
@@ -462,6 +542,45 @@ mod tests {
         let value = patches.get_patched(2050, &mut ctx)?;
         assert_eq!(value, Some(Scalar::primitive(54u64, NonNullable)));
         assert_eq!(patches.get_patched(2051, &mut ctx)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_each_visits_all_patches() -> VortexResult<()> {
+        let mut ctx = array_session().create_execution_ctx();
+        let patches = test_patches(&mut ctx)?;
+        let mut visited = Vec::new();
+        patches.apply_each(&mut ctx, |logical, ordinal| {
+            visited.push((logical, ordinal))
+        })?;
+        assert_eq!(
+            visited,
+            vec![(5, 0), (100, 1), (1023, 2), (1024, 3), (2050, 4)]
+        );
+
+        // A sliced patch set reports logical indices relative to the slice.
+        let sliced = patches
+            .slice(100..2050, &mut ctx)?
+            .expect("patches remain in slice");
+        let mut visited = Vec::new();
+        sliced.apply_each(&mut ctx, |logical, ordinal| {
+            visited.push((logical, ordinal))
+        })?;
+        assert_eq!(visited, vec![(0, 0), (923, 1), (924, 2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn view_matches_generic_search() -> VortexResult<()> {
+        let mut ctx = array_session().create_execution_ctx();
+        let patches = test_patches(&mut ctx)?;
+        let view = patches.view().expect("canonical children");
+        for index in [0, 5, 100, 1023, 1024, 1500, 2050, 2999, 5000] {
+            assert_eq!(
+                view.search_index(index),
+                patches.search_index(index, &mut ctx)?
+            );
+        }
         Ok(())
     }
 
