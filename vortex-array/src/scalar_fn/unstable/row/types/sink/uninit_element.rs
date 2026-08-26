@@ -72,12 +72,10 @@ unsafe impl<T: OutputElement + Copy + Default> OutputSink for UninitElementSink<
     type Row<'a> = &'a mut MaybeUninit<T>;
     type WriteToken = InitializedElement;
 
-    fn skipped_rows_initializer() -> Option<for<'a> fn(&mut Self::Rows<'a>)> {
-        Some(|rows| {
-            for row in rows.iter_mut() {
-                row.write(T::default());
-            }
-        })
+    fn initialize_skipped_rows(rows: &mut Self::Rows<'_>) {
+        for row in rows.iter_mut() {
+            row.write(T::default());
+        }
     }
 
     fn storage_dtype(_params: &Self::Params) -> DType {

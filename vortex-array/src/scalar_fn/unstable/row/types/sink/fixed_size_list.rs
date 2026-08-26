@@ -92,12 +92,10 @@ unsafe impl<T: OutputElement + Copy + Default> OutputSink for FixedSizeListSink<
     type Row<'a> = &'a mut [MaybeUninit<T>];
     type WriteToken = InitializedRow;
 
-    fn skipped_rows_initializer() -> Option<for<'a> fn(&mut Self::Rows<'a>)> {
-        Some(|rows| {
-            for element in rows.elements.iter_mut() {
-                element.write(T::default());
-            }
-        })
+    fn initialize_skipped_rows(rows: &mut Self::Rows<'_>) {
+        for element in rows.elements.iter_mut() {
+            element.write(T::default());
+        }
     }
 
     fn storage_dtype(params: &Self::Params) -> DType {
