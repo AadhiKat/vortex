@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::mem::MaybeUninit;
+use std::sync::LazyLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -149,9 +151,11 @@ pub(crate) fn apply_patches_to_uninit_range<S: NativePType, T: NativePType, F: F
     assert!(values.all_valid(ctx)?, "Patch values must be all valid");
     let values = values.as_slice::<S>();
 
-    // Chunked patch sets scatter through the chunk-local PatchesV2 form to exercise it on the
-    // real decompression path. The conversion is one pass over the (sparse) patch indices.
-    if patches.chunk_offsets().is_some() {
+    // When enabled, chunked patch sets scatter through the chunk-local PatchesV2 form to
+    // exercise it on the real decompression path. Converting per decompression costs a pass and
+    // allocations over the patch set, so this stays opt-in until the stored layout is
+    // chunk-local; the default path below is unchanged.
+    if use_patches_v2_scatter() && patches.chunk_offsets().is_some() {
         let v2 = PatchesV2::from_patches(patches, ctx)?;
         v2.apply_each(ctx, |logical, ordinal| {
             dst.set_value(logical, f(values[ordinal]));
@@ -173,6 +177,22 @@ pub(crate) fn apply_patches_to_uninit_range<S: NativePType, T: NativePType, F: F
 }
 
 static PATCHES_V2_APPLIES: AtomicU64 = AtomicU64::new(0);
+static PATCHES_V2_SCATTER: AtomicBool = AtomicBool::new(false);
+
+/// Returns whether decompression scatters chunked patches through [`PatchesV2`].
+///
+/// Enabled by [`force_patches_v2_scatter`] or the `VORTEX_PATCHES_V2_SCATTER=1` environment
+/// variable.
+pub fn use_patches_v2_scatter() -> bool {
+    static FROM_ENV: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VORTEX_PATCHES_V2_SCATTER").is_ok_and(|v| v == "1"));
+    PATCHES_V2_SCATTER.load(Ordering::Relaxed) || *FROM_ENV
+}
+
+/// Force the chunk-local patch scatter on or off for this process.
+pub fn force_patches_v2_scatter(enabled: bool) {
+    PATCHES_V2_SCATTER.store(enabled, Ordering::Relaxed);
+}
 
 /// The number of decompressions that scattered patches through [`PatchesV2`].
 ///

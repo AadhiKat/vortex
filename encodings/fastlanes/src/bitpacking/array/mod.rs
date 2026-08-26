@@ -385,6 +385,7 @@ mod test {
 
         let packed_with_patches = BitPackedData::encode(&parray, 9, &mut ctx).unwrap();
         assert!(packed_with_patches.patches().is_some());
+        crate::bitpack_decompress::force_patches_v2_scatter(true);
         let applies_before = crate::bitpack_decompress::patches_v2_apply_count();
         let packed_primitive = packed_with_patches
             .as_array()

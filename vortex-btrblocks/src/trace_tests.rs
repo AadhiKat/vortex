@@ -476,8 +476,10 @@ fn count_patches_v2_applies(scale_factor: f64, batch_size: usize) -> VortexResul
     use tpchgen::generators::PartSuppGenerator;
     use tpchgen_arrow::OrderArrow;
     use tpchgen_arrow::PartSuppArrow;
+    use vortex_fastlanes::bitpack_decompress::force_patches_v2_scatter;
     use vortex_fastlanes::bitpack_decompress::patches_v2_apply_count;
 
+    force_patches_v2_scatter(true);
     let before = patches_v2_apply_count();
     let mut ctx = execution_ctx();
     let session = trace_session();
