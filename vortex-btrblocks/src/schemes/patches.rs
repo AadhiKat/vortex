@@ -16,12 +16,23 @@ use vortex_array::patches::Patches;
 use vortex_error::VortexResult;
 use vortex_fastlanes::bitpack_compress::bitpack_encode;
 
-static PATCH_INDEX_BITPACK: AtomicBool = AtomicBool::new(true);
+static PATCH_INDEX_BITPACK: AtomicBool = AtomicBool::new(false);
 
-/// Toggles bitpacking of patch index children, on by default. Off is a measurement escape hatch
-/// for comparing compressed sizes with and without it in one process.
+/// Toggles bitpacking of patch index children.
+///
+/// Off by default: on TPC-H shaped data the per-array patch sets are too small for FastLanes
+/// packing to pay for itself, while the extra array node makes serialized trees larger and cold
+/// file opens measurably slower. `VORTEX_PATCH_INDEX_BITPACK=1` or this toggle turns it on for
+/// dense-patch workloads and for size measurements.
 pub fn force_patch_index_bitpack(enabled: bool) {
     PATCH_INDEX_BITPACK.store(enabled, Ordering::Relaxed);
+}
+
+fn patch_index_bitpack() -> bool {
+    static FROM_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("VORTEX_PATCH_INDEX_BITPACK").is_ok_and(|v| v == "1")
+    });
+    PATCH_INDEX_BITPACK.load(Ordering::Relaxed) || *FROM_ENV
 }
 
 /// Compresses the given patches by downscaling and bitpacking integers and checking for constant
@@ -73,7 +84,7 @@ pub fn compress_patches(patches: Patches, ctx: &mut ExecutionCtx) -> VortexResul
 /// FastLanes packs in 1024-value chunks and pads the tail, so short children stay unpacked —
 /// padding would outweigh the width saving.
 fn bitpack_index_child(array: PrimitiveArray, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-    if !PATCH_INDEX_BITPACK.load(Ordering::Relaxed)
+    if !patch_index_bitpack()
         || array.len() < PATCH_CHUNK_SIZE
         || array.dtype().is_nullable()
         || !array.ptype().is_unsigned_int()
