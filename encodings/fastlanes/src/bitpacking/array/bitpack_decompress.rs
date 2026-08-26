@@ -154,14 +154,10 @@ pub(crate) fn apply_patches_to_uninit_range<S: NativePType, T: NativePType, F: F
     // When enabled, chunked patch sets scatter through the chunk-local PatchesV2 form to
     // exercise it on the real decompression path. Converting per decompression costs a pass and
     // allocations over the patch set, so this stays opt-in until the stored layout is
-    // chunk-local; the default path below is unchanged.
+    // chunk-local; the default path below is unchanged and the branch stays out of line to keep
+    // it out of the hot scatter loop's codegen.
     if use_patches_v2_scatter() && patches.chunk_offsets().is_some() {
-        let v2 = PatchesV2::from_patches(patches, ctx)?;
-        v2.apply_each(ctx, |logical, ordinal| {
-            dst.set_value(logical, f(values[ordinal]));
-        })?;
-        PATCHES_V2_APPLIES.fetch_add(1, Ordering::Relaxed);
-        return Ok(());
+        return apply_patches_v2(dst, patches, values, ctx, f);
     }
 
     let indices = patches.indices().clone().execute::<PrimitiveArray>(ctx)?;
@@ -173,6 +169,24 @@ pub(crate) fn apply_patches_to_uninit_range<S: NativePType, T: NativePType, F: F
             );
         }
     });
+    Ok(())
+}
+
+/// Scatter patch values through the chunk-local [`PatchesV2`] form.
+#[cold]
+#[inline(never)]
+fn apply_patches_v2<S: NativePType, T: NativePType, F: Fn(S) -> T>(
+    dst: &mut UninitRange<T>,
+    patches: &Patches,
+    values: &[S],
+    ctx: &mut ExecutionCtx,
+    f: F,
+) -> VortexResult<()> {
+    let v2 = PatchesV2::from_patches(patches, ctx)?;
+    v2.apply_each(ctx, |logical, ordinal| {
+        dst.set_value(logical, f(values[ordinal]));
+    })?;
+    PATCHES_V2_APPLIES.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
