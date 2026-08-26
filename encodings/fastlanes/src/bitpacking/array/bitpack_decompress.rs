@@ -182,6 +182,8 @@ fn apply_patches_v2<S: NativePType, T: NativePType, F: Fn(S) -> T>(
     ctx: &mut ExecutionCtx,
     f: F,
 ) -> VortexResult<()> {
+    static ANNOUNCE: std::sync::Once = std::sync::Once::new();
+    ANNOUNCE.call_once(|| eprintln!("vortex: PatchesV2 decompression scatter active"));
     let v2 = PatchesV2::from_patches(patches, ctx)?;
     v2.apply_each(ctx, |logical, ordinal| {
         dst.set_value(logical, f(values[ordinal]));
