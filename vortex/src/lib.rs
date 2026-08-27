@@ -146,7 +146,10 @@ pub mod compressor {
     pub use vortex_btrblocks::BtrBlocksCompressor;
     pub use vortex_btrblocks::BtrBlocksCompressorBuilder;
     pub use vortex_btrblocks::Scheme;
+    pub use vortex_btrblocks::SchemeExt;
     pub use vortex_btrblocks::SchemeId;
+    pub use vortex_btrblocks::schemes::float::FloatQuantV2Scheme;
+    pub use vortex_btrblocks::schemes::float::float_quant_v2_encode_counts;
 }
 
 /// Vortex editions: named, frozen sets of encodings with a read-compatibility guarantee.

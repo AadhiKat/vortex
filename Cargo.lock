@@ -9752,6 +9752,7 @@ dependencies = [
  "codspeed-divan-compat",
  "insta",
  "itertools 0.14.0",
+ "num-traits",
  "pco",
  "rand 0.10.2",
  "rstest",

@@ -44,6 +44,7 @@ pub const ALL_SCHEMES: &[&dyn Scheme] = &[
     ////////////////////////////////////////////////////////////////////////////////////////////////
     &float::ALPScheme,
     &float::ALPRDScheme,
+    &float::FloatQuantV2Scheme,
     &float::FloatDictScheme,
     &float::NullDominatedSparseScheme,
     &float::FloatRLEScheme,

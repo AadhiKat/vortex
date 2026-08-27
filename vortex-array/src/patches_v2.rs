@@ -20,8 +20,11 @@
 //! [`Patches`]: crate::patches::Patches
 
 use std::ops::Range;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use num_traits::AsPrimitive;
+use num_traits::PrimInt;
 use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -42,6 +45,39 @@ use crate::scalar::Scalar;
 use crate::search_sorted::SearchResult;
 use crate::validity::Validity;
 
+/// How patch values combine with already-decoded base values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PatchMode {
+    /// The patch value replaces the base value.
+    #[default]
+    Replace,
+    /// The patch value is bitwise-ORed into the base value, supplying low bits the base does not
+    /// store (FloatQuant-style: the base holds the value with its low bits shifted away and
+    /// shifted back up on decode, so most elements need no patch).
+    CombineLow,
+    /// The patch value is shifted left by `shift` and bitwise-ORed into the base value, supplying
+    /// high bits above a `shift`-bit base (block-residual-style: the base stores only the low
+    /// `shift` bits and outliers patch their high bits back in).
+    CombineHigh {
+        /// Number of low bits held by the base value.
+        shift: u8,
+    },
+}
+
+static REPLACE_APPLIES: AtomicU64 = AtomicU64::new(0);
+static COMBINE_LOW_APPLIES: AtomicU64 = AtomicU64::new(0);
+static COMBINE_HIGH_APPLIES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns how many [`PatchesV2::apply_into`] calls ran per mode:
+/// `(replace, combine_low, combine_high)`.
+pub fn patches_v2_mode_applies() -> (u64, u64, u64) {
+    (
+        REPLACE_APPLIES.load(Ordering::Relaxed),
+        COMBINE_LOW_APPLIES.load(Ordering::Relaxed),
+        COMBINE_HIGH_APPLIES.load(Ordering::Relaxed),
+    )
+}
+
 /// Sparse patch values addressed by chunk-local `u16` indices.
 #[derive(Debug, Clone)]
 pub struct PatchesV2 {
@@ -54,6 +90,8 @@ pub struct PatchesV2 {
     values: ArrayRef,
     /// `u32` prefix patch counts per chunk, with a leading zero.
     chunk_offsets: ArrayRef,
+    /// How patch values combine with base values on decode.
+    mode: PatchMode,
 }
 
 impl PatchesV2 {
@@ -157,7 +195,19 @@ impl PatchesV2 {
             indices,
             values,
             chunk_offsets,
+            mode: PatchMode::Replace,
         }
+    }
+
+    /// Returns this patch set with the given combine mode.
+    pub fn with_mode(mut self, mode: PatchMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Returns how patch values combine with base values on decode.
+    pub fn mode(&self) -> PatchMode {
+        self.mode
     }
 
     /// Convert a global-index [`Patches`] into chunk-local form.
@@ -194,7 +244,14 @@ impl PatchesV2 {
     }
 
     /// Convert back into a global-index [`Patches`].
+    ///
+    /// Only [`PatchMode::Replace`] patch sets convert: [`Patches`] has no combine semantics.
     pub fn to_patches(&self, ctx: &mut ExecutionCtx) -> VortexResult<Patches> {
+        vortex_ensure!(
+            self.mode == PatchMode::Replace,
+            "only Replace-mode PatchesV2 can convert to Patches, got {:?}",
+            self.mode
+        );
         let (locals, offsets) = self.canonical_parts(ctx)?;
         let mut globals = Vec::with_capacity(locals.len());
         for chunk_idx in 0..offsets.len() - 1 {
@@ -303,6 +360,42 @@ impl PatchesV2 {
         Ok(())
     }
 
+    /// Scatter the patch values into `out` according to this patch set's [`PatchMode`].
+    ///
+    /// `out` holds the decoded base values; each patched position is overwritten (Replace) or
+    /// bitwise-OR-combined with the (optionally shifted) patch value (CombineLow / CombineHigh).
+    pub fn apply_into<T>(&self, out: &mut [T], ctx: &mut ExecutionCtx) -> VortexResult<()>
+    where
+        T: crate::dtype::NativePType + PrimInt,
+    {
+        vortex_ensure!(
+            out.len() == self.array_len,
+            "PatchesV2 apply_into expects {} elements, got {}",
+            self.array_len,
+            out.len()
+        );
+        let values = self.values.clone().execute::<PrimitiveArray>(ctx)?;
+        let values = values.as_slice::<T>();
+        match self.mode {
+            PatchMode::Replace => {
+                REPLACE_APPLIES.fetch_add(1, Ordering::Relaxed);
+                self.apply_each(ctx, |logical, ordinal| out[logical] = values[ordinal])
+            }
+            PatchMode::CombineLow => {
+                COMBINE_LOW_APPLIES.fetch_add(1, Ordering::Relaxed);
+                self.apply_each(ctx, |logical, ordinal| {
+                    out[logical] = out[logical] | values[ordinal]
+                })
+            }
+            PatchMode::CombineHigh { shift } => {
+                COMBINE_HIGH_APPLIES.fetch_add(1, Ordering::Relaxed);
+                self.apply_each(ctx, |logical, ordinal| {
+                    out[logical] = out[logical] | (values[ordinal] << usize::from(shift))
+                })
+            }
+        }
+    }
+
     /// Return the patch value at logical `index`, if one exists.
     pub fn get_patched(
         &self,
@@ -345,15 +438,18 @@ impl PatchesV2 {
                 Ok(u32::try_from(offset)?)
             })
             .collect::<VortexResult<_>>()?;
-        Ok(Some(unsafe {
-            Self::new_unchecked(
-                range.len(),
-                grid_start % PATCH_CHUNK_SIZE,
-                self.indices.slice(patch_start..patch_end)?,
-                self.values.slice(patch_start..patch_end)?,
-                PrimitiveArray::new(Buffer::from(rebased), Validity::NonNullable).into_array(),
-            )
-        }))
+        Ok(Some(
+            unsafe {
+                Self::new_unchecked(
+                    range.len(),
+                    grid_start % PATCH_CHUNK_SIZE,
+                    self.indices.slice(patch_start..patch_end)?,
+                    self.values.slice(patch_start..patch_end)?,
+                    PrimitiveArray::new(Buffer::from(rebased), Validity::NonNullable).into_array(),
+                )
+            }
+            .with_mode(self.mode),
+        ))
     }
 
     /// Execute the index and chunk-offset children into typed buffers.
@@ -567,6 +663,43 @@ mod tests {
             visited.push((logical, ordinal))
         })?;
         assert_eq!(visited, vec![(0, 0), (923, 1), (924, 2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_into_modes() -> VortexResult<()> {
+        let mut ctx = array_session().create_execution_ctx();
+        // Patches at rows 1 and 3 of a 4-row array, patch values 0b01 and 0b10.
+        let indices = PrimitiveArray::new(buffer![1u64, 3], Validity::NonNullable);
+        let values = PrimitiveArray::new(buffer![0b01u64, 0b10], Validity::NonNullable);
+        let global = Patches::new(4, 0, indices.into_array(), values.into_array(), None)?;
+        let patches = PatchesV2::from_patches(&global, &mut ctx)?;
+
+        let mut out = [0b100u64; 4];
+        patches.apply_into(&mut out, &mut ctx)?;
+        assert_eq!(out, [0b100, 0b01, 0b100, 0b10]);
+
+        let mut out = [0b100u64; 4];
+        patches
+            .clone()
+            .with_mode(PatchMode::CombineLow)
+            .apply_into(&mut out, &mut ctx)?;
+        assert_eq!(out, [0b100, 0b101, 0b100, 0b110]);
+
+        let mut out = [0b100u64; 4];
+        patches
+            .clone()
+            .with_mode(PatchMode::CombineHigh { shift: 3 })
+            .apply_into(&mut out, &mut ctx)?;
+        assert_eq!(out, [0b100, 0b1100, 0b100, 0b10100]);
+
+        // Combine-mode patch sets no longer round-trip into global Patches.
+        assert!(
+            patches
+                .with_mode(PatchMode::CombineLow)
+                .to_patches(&mut ctx)
+                .is_err()
+        );
         Ok(())
     }
 

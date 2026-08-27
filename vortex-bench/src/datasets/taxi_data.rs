@@ -122,3 +122,110 @@ pub async fn taxi_data_vortex_compact() -> Result<PathBuf> {
     })
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use vortex::array::ArrayEq;
+    use vortex::array::Canonical;
+    use vortex::array::EqMode;
+    use vortex::array::VortexSessionExecute;
+    use vortex::array::arrays::Struct;
+    use vortex::array::arrays::chunked::ChunkedArrayExt;
+    use vortex::array::arrays::struct_::StructArrayExt;
+    use vortex::array::patches_v2::patches_v2_mode_applies;
+    use vortex::compressor::BtrBlocksCompressorBuilder;
+    use vortex::compressor::FloatQuantV2Scheme;
+    use vortex::compressor::SchemeExt;
+    use vortex::compressor::float_quant_v2_encode_counts;
+
+    use super::*;
+    use crate::conversions::parquet_to_vortex_chunks;
+
+    /// Compress the taxi dataset with the default schemes (FloatQuantV2 enabled), decode it back,
+    /// and report which patch combine modes were exercised.
+    ///
+    /// Every column is also compressed by a control compressor with FloatQuantV2 excluded, so a
+    /// column that fails equality under both compressors points at the comparison or another
+    /// scheme, not at FloatQuantV2.
+    ///
+    /// Ignored: downloads the taxi parquet file. Run with:
+    /// `cargo test -p vortex-bench --release taxi_float_quant -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn taxi_float_quant_v2_report() -> Result<()> {
+        let chunks = parquet_to_vortex_chunks(taxi_data_parquet().await?).await?;
+        let compressor = BtrBlocksCompressorBuilder::default().build();
+        let control_compressor = BtrBlocksCompressorBuilder::default()
+            .exclude_schemes([FloatQuantV2Scheme.id()])
+            .build();
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let mut plain_bytes = 0u64;
+        let mut compressed_bytes = 0u64;
+        let mut control_bytes = 0u64;
+        let mut quant_nodes = 0usize;
+        for idx in 0..chunks.nchunks() {
+            let chunk = chunks.chunk(idx);
+            let compressed = compressor.compress(chunk, &mut ctx)?;
+            let control_compressed = control_compressor.compress(chunk, &mut ctx)?;
+            plain_bytes += chunk.nbytes() as u64;
+            compressed_bytes += compressed.nbytes() as u64;
+            control_bytes += control_compressed.nbytes() as u64;
+            quant_nodes += compressed
+                .tree_display()
+                .to_string()
+                .matches("float_quant_v2")
+                .count();
+
+            let expected = chunk.clone().execute::<Canonical>(&mut ctx)?.into_array();
+            let decoded = compressed.execute::<Canonical>(&mut ctx)?.into_array();
+            let control_decoded = control_compressed
+                .execute::<Canonical>(&mut ctx)?
+                .into_array();
+            let expected = expected.as_::<Struct>();
+            let decoded = decoded.as_::<Struct>();
+            let control_decoded = control_decoded.as_::<Struct>();
+            for (field_idx, name) in expected.names().iter().enumerate() {
+                // Struct canonicalization is shallow: execute each field so encoded children
+                // (including FloatQuantV2) actually decode.
+                let exp = expected
+                    .unmasked_field(field_idx)
+                    .clone()
+                    .execute::<Canonical>(&mut ctx)?
+                    .into_array();
+                let quant = decoded
+                    .unmasked_field(field_idx)
+                    .clone()
+                    .execute::<Canonical>(&mut ctx)?
+                    .into_array();
+                let control = control_decoded
+                    .unmasked_field(field_idx)
+                    .clone()
+                    .execute::<Canonical>(&mut ctx)?
+                    .into_array();
+                let quant_eq = exp.array_eq(&quant, EqMode::Value);
+                let control_eq = exp.array_eq(&control, EqMode::Value);
+                if quant_eq != control_eq {
+                    println!(
+                        "chunk {idx} field {name}: quant_eq={quant_eq} control_eq={control_eq}"
+                    );
+                }
+                assert!(
+                    quant_eq || !control_eq,
+                    "chunk {idx} field {name} mismatches only with FloatQuantV2 enabled"
+                );
+            }
+        }
+
+        let (low_encodes, high_encodes) = float_quant_v2_encode_counts();
+        let (replace_applies, low_applies, high_applies) = patches_v2_mode_applies();
+        println!("taxi: plain={plain_bytes} quant={compressed_bytes} control={control_bytes}");
+        println!("float_quant_v2 nodes selected: {quant_nodes}");
+        println!("float_quant_v2 encodes: combine_low={low_encodes} combine_high={high_encodes}");
+        println!(
+            "patches_v2 applies: replace={replace_applies} combine_low={low_applies} \
+             combine_high={high_applies}"
+        );
+        Ok(())
+    }
+}
